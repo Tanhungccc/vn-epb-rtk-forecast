@@ -13,6 +13,7 @@
 import math
 import re
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -39,7 +40,10 @@ SWPC_URLS = {
 
 BKG_NRT_BASE = "https://igs.bkg.bund.de/root_ftp/IGS/nrt"
 BKG_OBS_BASE = "https://igs.bkg.bund.de/root_ftp/IGS/obs"
+# Trạm gốc trong dữ liệu huấn luyện (chỉ có file daily trên BKG OBS)
 IGS_STATIONS = ("HKSL", "CUSV", "PIMO", "NTUS")
+# 4 trạm BKG NRT hourly 30s thực sự hoạt động ở dải kinh độ VN/Đông Á (có HUMG tại Hà Nội)
+LIVE_NRT_STATIONS = ("HUMG", "CIBG", "JOG2", "WUH2")
 FORECAST_LOG_PATH = ROOT / "data" / "forecast_log.parquet"
 
 
@@ -222,38 +226,45 @@ def fetch_latest_ionex_or_nan(now_utc: datetime) -> tuple[dict, str, bool]:
 
 
 def fetch_hourly_igs_roti(now_utc: datetime) -> tuple[dict[str, float], str, int]:
-    """Kéo RINEX 30s theo giờ (2–3 giờ gần nhất) từ BKG cho 4 trạm HKSL/CUSV/PIMO/NTUS.
+    """Kéo RINEX 30s theo giờ (3 giờ gần nhất) từ BKG NRT cho 4 trạm khu vực (HUMG, CIBG, JOG2, WUH2).
 
     Trả về: (igs_roti_dict, status_str, n_live_stations).
+    Lưu ý khoa học: không ghi đè sang cột HKSL/CUSV/PIMO/NTUS của mô hình để tránh lệch tọa độ trạm.
     """
     out_dir = ROOT / "data" / "raw" / "igs_live"
     out_dir.mkdir(parents=True, exist_ok=True)
+    # Dọn file NRT cũ hơn 24h để giữ thư mục gọn nhẹ
+    cutoff = time.time() - 24 * 3600
+    for old_f in out_dir.glob("*.crx.gz"):
+        try:
+            if old_f.stat().st_mtime < cutoff:
+                old_f.unlink()
+        except OSError:
+            pass
 
-    # Lấy 3 giờ gần nhất để tránh khuyết biên cửa sổ ROTI 5 phút / độ trễ đẩy file lên BKG
+    # Lùi 1–4 giờ để tránh file giờ hiện tại chưa kịp đẩy lên BKG NRT
     base_hr = now_utc.replace(minute=0, second=0, microsecond=0)
-    hour_slots = [base_hr - timedelta(hours=h) for h in (0, 1, 2)]
+    hour_slots = [base_hr - timedelta(hours=h) for h in (1, 2, 3, 4)]
 
     dir_listings: list[tuple[str, str]] = []
     for dt_hr in hour_slots:
         doy = dt_hr.timetuple().tm_yday
-        for base in (BKG_NRT_BASE, BKG_OBS_BASE):
-            url_dir = (
-                f"{base}/{doy:03d}/{dt_hr.hour:02d}/"
-                if base == BKG_NRT_BASE
-                else f"{base}/{dt_hr.year}/{doy:03d}/{dt_hr.hour:02d}/"
-            )
-            try:
-                resp = requests.get(url_dir, timeout=10)
-                if resp.status_code == 200:
-                    dir_listings.append((url_dir, resp.text))
+        url_dir = f"{BKG_NRT_BASE}/{doy:03d}/{dt_hr.hour:02d}/"
+        try:
+            resp = requests.get(url_dir, timeout=10)
+            if resp.status_code == 200 and ".crx.gz" in resp.text:
+                dir_listings.append((url_dir, resp.text))
+                if len(dir_listings) >= 3:
                     break
-            except Exception:
-                continue
+        except Exception:
+            continue
 
     igs_vals = {f"igs_{st.lower()}_roti": float("nan") for st in IGS_STATIONS}
+    for st in LIVE_NRT_STATIONS:
+        igs_vals[f"igs_{st.lower()}_roti"] = float("nan")
     live_stations: list[str] = []
 
-    for st in IGS_STATIONS:
+    for st in LIVE_NRT_STATIONS:
         phase_frames = []
         for url_dir, html in dir_listings:
             matches = re.findall(rf'href="({st}[^"]+30S_MO\.crx\.gz)"', html, flags=re.I)
@@ -285,13 +296,13 @@ def fetch_hourly_igs_roti(now_utc: datetime) -> tuple[dict[str, float], str, int
                 live_stations.append(st)
 
     n_live = len(live_stations)
-    if n_live == len(IGS_STATIONS):
-        igs_status = f"Live BKG 4/4 trạm ({', '.join(live_stations)})"
+    if n_live == len(LIVE_NRT_STATIONS):
+        igs_status = f"Live BKG NRT 4/4 ({', '.join(live_stations)})"
     elif n_live > 0:
-        missing = [s for s in IGS_STATIONS if s not in live_stations]
-        igs_status = f"Live {n_live}/4 ({', '.join(live_stations)}) | NaN: {', '.join(missing)}"
+        missing = [s for s in LIVE_NRT_STATIONS if s not in live_stations]
+        igs_status = f"Live NRT {n_live}/4 ({', '.join(live_stations)}) | Chưa có: {', '.join(missing)}"
     else:
-        igs_status = "Fallback NaN (BKG chưa có file giờ mới)"
+        igs_status = "Fallback NaN (BKG NRT chưa có file giờ mới)"
 
     return igs_vals, igs_status, n_live
 

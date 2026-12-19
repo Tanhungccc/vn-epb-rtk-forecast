@@ -125,23 +125,43 @@ def _redact_token(text: object, token: str = "") -> str:
     return re.sub(r"/bot[0-9A-Za-z:_-]+/", "/bot<REDACTED>/", s)
 
 
-def _send_reply(token: str, chat_id: int | str, text: str) -> None:
-    requests.post(
-        f"https://api.telegram.org/bot{token}/sendMessage",
-        json={"chat_id": chat_id, "text": text, "parse_mode": "Markdown", "disable_web_page_preview": True},
-        timeout=15,
-    )
+def _log(msg: str, token: str = "") -> None:
+    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    print(f"[{ts}] {_redact_token(msg, token)}", flush=True)
 
 
-def register_commands(token: str) -> dict:
+def _send_reply(token: str, chat_id: int | str, text: str, session: requests.Session | None = None) -> None:
+    client = session or requests
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    payload = {"chat_id": chat_id, "text": text, "parse_mode": "Markdown", "disable_web_page_preview": True}
+    for att in range(2):
+        try:
+            r = client.post(url, json=payload, timeout=15)
+            if r.ok:
+                return
+            # Nếu Telegram từ chối cú pháp Markdown, gửi lại dạng text thường
+            if r.status_code == 400 and payload.get("parse_mode"):
+                payload = {k: v for k, v in payload.items() if k != "parse_mode"}
+                continue
+            _log(f"sendMessage error {r.status_code}: {r.text}", token)
+            return
+        except requests.RequestException as exc:
+            if att == 0:
+                time.sleep(2)
+                continue
+            _log(f"sendMessage failed: {exc}", token)
+
+
+def register_commands(token: str, session: requests.Session | None = None) -> dict:
     """Đăng ký menu lệnh `/` hiển thị sẵn trên khung chat Telegram."""
+    client = session or requests
     commands = [
         {"command": "dubao", "description": "Dự báo EPB 3 miền & khuyến nghị RTK/UAV"},
         {"command": "swpc", "description": "Chỉ số gió Mặt Trời & bão từ (NOAA SWPC)"},
         {"command": "web", "description": "Mở Web App bản đồ 3D trực tuyến"},
         {"command": "help", "description": "Xem hướng dẫn sử dụng bot"},
     ]
-    r = requests.post(
+    r = client.post(
         f"https://api.telegram.org/bot{token}/setMyCommands",
         json={"commands": commands},
         timeout=15,
@@ -152,24 +172,43 @@ def register_commands(token: str) -> dict:
 def run_polling() -> None:
     send_alert.load_env_file()
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    if "TELEGRAM_BOT_TOKEN" in token:
+        token = token.split("TELEGRAM_BOT_TOKEN", 1)[-1].lstrip(":= ").strip()
     if not token:
         raise RuntimeError("Thiếu TELEGRAM_BOT_TOKEN trong .env hoặc biến môi trường.")
 
+    session = requests.Session()
+    reg_ok = False
     try:
-        reg = register_commands(token)
-        reg_ok = reg.get("ok")
+        reg = register_commands(token, session=session)
+        reg_ok = bool(reg.get("ok"))
     except Exception as e:  # noqa: BLE001
-        print(f"Cảnh báo setMyCommands: {_redact_token(e, token)}", flush=True)
-        reg_ok = False
-    print(f"Bot đang chạy (setMyCommands={reg_ok})... Nhấn Ctrl+C để dừng.", flush=True)
+        _log(f"Cảnh báo setMyCommands: {e}", token)
+    _log(f"Bot đang chạy (setMyCommands={reg_ok})... Nhấn Ctrl+C để dừng.", token)
 
     offset = None
+    err_streak = 0
     while True:
         try:
             params = {"timeout": 25}
             if offset is not None:
                 params["offset"] = offset
-            resp = requests.get(f"https://api.telegram.org/bot{token}/getUpdates", params=params, timeout=35).json()
+            r = session.get(f"https://api.telegram.org/bot{token}/getUpdates", params=params, timeout=35)
+            resp = r.json()
+            if not resp.get("ok"):
+                err_streak += 1
+                wait = min(60, 5 * (2 ** min(err_streak - 1, 4)))
+                _log(f"getUpdates API error {r.status_code}: {resp.get('description', resp)} (chờ {wait}s)", token)
+                time.sleep(wait)
+                continue
+            err_streak = 0
+            if not reg_ok:
+                try:
+                    reg_ok = bool(register_commands(token, session=session).get("ok"))
+                    if reg_ok:
+                        _log("Đã đăng ký lại setMyCommands=True sau khi có mạng.", token)
+                except Exception:
+                    pass
             for upd in resp.get("result", []):
                 offset = upd["update_id"] + 1
                 msg = upd.get("message") or {}
@@ -177,14 +216,25 @@ def run_polling() -> None:
                 chat_id = (msg.get("chat") or {}).get("id")
                 if chat_id and text.startswith("/"):
                     reply = handle_command(text)
-                    _send_reply(token, chat_id, reply)
-                    print(f"[{chat_id}] {text} -> replied", flush=True)
+                    _send_reply(token, chat_id, reply, session=session)
+                    _log(f"[{chat_id}] {text} -> replied", token)
         except KeyboardInterrupt:
-            print("Đã dừng bot.", flush=True)
+            _log("Đã dừng bot.", token)
             break
         except Exception as e:  # noqa: BLE001
-            print(f"Lỗi polling: {_redact_token(e, token)}", flush=True)
-            time.sleep(5)
+            err_streak += 1
+            wait = min(60, 5 * (2 ** min(err_streak - 1, 4)))
+            # Đóng và mở lại Session sau lỗi socket/SSL để tránh giữ kết nối chết sau khi máy sleep/wake
+            if isinstance(e, requests.exceptions.RequestException):
+                try:
+                    session.close()
+                except Exception:
+                    pass
+                session = requests.Session()
+            # Giảm spam log: chỉ in lỗi mạng liên tiếp lần 1, 2, 5, 10, ...
+            if err_streak <= 2 or err_streak % 5 == 0:
+                _log(f"Lỗi polling (#{err_streak}, chờ {wait}s): {e}", token)
+            time.sleep(wait)
 
 
 if __name__ == "__main__":

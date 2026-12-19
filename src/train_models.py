@@ -261,13 +261,12 @@ def train_one(
                 cand_cal = CalibratedClassifierCV(FrozenEstimator(base_clf), method=cal_method)
                 cand_cal.fit(val[feat_cols], y_val)
                 val_prob_cal = cand_cal.predict_proba(val[feat_cols])[:, 1]
-                # xgb_resid khởi tạo từ log-odds mùa vụ đã hiệu chuẩn nên có thể thắng Platt scaling trên Val Brier
+                # xgb_resid khởi tạo từ log-odds 4 mùa đã hiệu chuẩn: dùng shrinkage cố định 0.5 về prior mùa
+                # để tránh Platt sigmoid toàn cục đẩy xác suất mùa thấp điểm (winter_early/summer) lên cao.
                 if m_name == "xgb_resid":
-                    val_prob_raw = base_clf.predict_proba(val[feat_cols])[:, 1]
-                    if brier_score_loss(y_val, val_prob_raw) <= brier_score_loss(y_val, val_prob_cal):
-                        cal_model, val_prob = base_clf, val_prob_raw
-                    else:
-                        cal_model, val_prob = cand_cal, val_prob_cal
+                    base_clf.shrinkage = 0.5
+                    cal_model = base_clf
+                    val_prob = cal_model.predict_proba(val[feat_cols])[:, 1]
                 else:
                     cal_model, val_prob = cand_cal, val_prob_cal
                 th = best_tss_threshold(y_val, val_prob)

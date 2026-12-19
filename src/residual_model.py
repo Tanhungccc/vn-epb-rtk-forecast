@@ -49,15 +49,25 @@ class ClimatologyResidualXGB(BaseEstimator, ClassifierMixin):
         fallback_prob: float,
         use_season: bool = True,
         season_fallback: dict[str, float] | None = None,
+        shrinkage: float = 1.0,
+        n_estimators: int = 200,
+        reg_lambda: float = 5.0,
+        learning_rate: float = 0.03,
+        max_depth: int = 2,
     ):
         self.f107_col = f107_col
         self.clim_tbl = clim_tbl
         self.fallback_prob = fallback_prob
         self.use_season = use_season
         self.season_fallback = season_fallback or {}
+        self.shrinkage = float(shrinkage)
+        self.n_estimators = int(n_estimators)
+        self.reg_lambda = float(reg_lambda)
+        self.learning_rate = float(learning_rate)
+        self.max_depth = int(max_depth)
         self.clf = XGBClassifier(
-            n_estimators=200, max_depth=2, learning_rate=0.03,
-            subsample=0.8, colsample_bytree=0.8, reg_lambda=5.0,
+            n_estimators=self.n_estimators, max_depth=self.max_depth, learning_rate=self.learning_rate,
+            subsample=0.8, colsample_bytree=0.8, reg_lambda=self.reg_lambda,
             random_state=42, eval_metric="logloss",
         )
 
@@ -90,7 +100,16 @@ class ClimatologyResidualXGB(BaseEstimator, ClassifierMixin):
         return self
 
     def predict_proba(self, X: pd.DataFrame) -> np.ndarray:
-        return self.clf.predict_proba(X, base_margin=self._margins(X))
+        bm = self._margins(X)
+        raw_p1 = self.clf.predict_proba(X, base_margin=bm)[:, 1]
+        alpha = float(getattr(self, "shrinkage", 1.0))
+        if alpha == 1.0:
+            p1 = raw_p1
+        else:
+            delta = _logit(raw_p1) - bm
+            logits = bm + alpha * delta
+            p1 = 1.0 / (1.0 + np.exp(-np.clip(logits, -30.0, 30.0)))
+        return np.column_stack([1.0 - p1, p1])
 
     def decision_function(self, X: pd.DataFrame) -> np.ndarray:
         """Trả về log-odds 1D của lớp 1 để sklearn 1.9 CalibratedClassifierCV không lấy nhầm cột p0."""
