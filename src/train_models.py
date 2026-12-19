@@ -166,6 +166,7 @@ def train_one(
     models_dir: Path | None = None,
     drop_igs: bool = False,
     use_seasonal_clim: bool = True,
+    rolling: bool = False,
 ) -> dict:
     pts_col, s4_col = COL_MAP[target]
     work, feat_cols = build_lagged(df, lead, s4_col)
@@ -176,17 +177,23 @@ def train_one(
     masked["y_bin"] = (masked[s4_col] >= s4_thresh).astype(int)
     masked["season"] = season_from_df(masked)
 
-    has_2026 = (masked["year"] >= 2026).any()
-    if has_2026:
-        tr_all = masked[masked["year"] < 2026].copy()
-        te = masked[masked["year"] >= 2026].copy()
+    if rolling:
+        # Chế độ retrain cuộn: học trên toàn bộ dữ liệu truyền vào (bao gồm 2026–2027+);
+        # tập đối đầu thật sự đã được retrain_pipeline tách riêng ở ngoài.
+        tr_all = masked.copy()
+        tr_in, val = stratified_seasonal_blocked_split(tr_all, val_frac=0.25)
+        te = val.copy()
     else:
-        dates = sorted(masked["date"].unique())
-        sp = max(2, int(len(dates) * 0.70))
-        tr_all = masked[masked["date"].isin(set(dates[:sp]))].copy()
-        te = masked[masked["date"].isin(set(dates[sp:]))].copy()
-
-    tr_in, val = stratified_seasonal_blocked_split(tr_all, val_frac=0.25)
+        has_2026 = (masked["year"] >= 2026).any()
+        if has_2026:
+            tr_all = masked[masked["year"] < 2026].copy()
+            te = masked[masked["year"] >= 2026].copy()
+        else:
+            dates = sorted(masked["date"].unique())
+            sp = max(2, int(len(dates) * 0.70))
+            tr_all = masked[masked["date"].isin(set(dates[:sp]))].copy()
+            te = masked[masked["date"].isin(set(dates[sp:]))].copy()
+        tr_in, val = stratified_seasonal_blocked_split(tr_all, val_frac=0.25)
 
     y_tr_in, y_val, y_te = tr_in["y_bin"].to_numpy(), val["y_bin"].to_numpy(), te["y_bin"].to_numpy()
     y_tr_all = tr_all["y_bin"].to_numpy()
@@ -277,6 +284,8 @@ def train_one(
                 prob = base_clf.predict_proba(te[feat_cols])[:, 1]
         met = eval_metrics(y_te, prob, thresh=th)
         met["th"] = th
+        # Khi rolling=True (te == val), tránh thiên vị in-sample cho xgb/lgb vừa fit Platt sigmoid trên chính val
+        sel_brier = brier_score_loss(y_val, base_clf.predict_proba(val[feat_cols])[:, 1]) if (rolling and len(np.unique(y_val)) >= 2) else met["brier"]
         season_met = {}
         for s_name in ("equinox", "winter_early", "winter_late", "summer"):
             sm = (te["season"] == s_name).to_numpy()
@@ -288,8 +297,8 @@ def train_one(
                 season_met[s_name] = s_ev
         met["by_season"] = season_met
         results[m_name] = met
-        if met["brier"] < best_brier and cal_model is not None:
-            best_brier = met["brier"]
+        if sel_brier < best_brier and cal_model is not None:
+            best_brier = sel_brier
             best_name = m_name
             best_bundle = {
                 "target": target,
@@ -303,6 +312,8 @@ def train_one(
                 "test_metrics": met,
                 "use_seasonal_clim": use_seasonal_clim,
                 "drop_igs": drop_igs,
+                "n_tr_total": int(len(tr_all)),
+                "train_max_date": str(tr_all["date"].max()) if not tr_all.empty else "",
             }
 
     if models_dir is not None and best_bundle is not None:

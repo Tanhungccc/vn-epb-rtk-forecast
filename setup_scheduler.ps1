@@ -27,10 +27,11 @@ $VerifyAction = New-ScheduledTaskAction -Execute $PythonwExe -Argument "-m src.v
 $VerifyTrigger = New-ScheduledTaskTrigger -Daily -At "09:00"
 Register-ScheduledTask -TaskName "VN_EPB_Verify_Daily" -Action $VerifyAction -Trigger $VerifyTrigger -Description "Đối chiếu tự động nhật ký dự báo EPB với vệ tinh COSMIC-2 lúc 09:00 hàng ngày." -Force
 
-# 3. Tự động đối đầu Champion vs Challenger mỗi 30 ngày (09:30 LT)
-$RetrainAction = New-ScheduledTaskAction -Execute $PythonwExe -Argument "-m src.retrain_pipeline" -WorkingDirectory $ProjectRoot
+# 3. Tự động đối đầu Champion vs Challenger (rolling) mỗi 30 ngày (09:30 LT)
+$RetrainAction = New-ScheduledTaskAction -Execute $PythonwExe -Argument "-m src.retrain_pipeline --eval-days 60 --min-eval-samples 30" -WorkingDirectory $ProjectRoot
 $RetrainTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date).Date.AddDays(30).AddHours(9.5) -RepetitionInterval (New-TimeSpan -Days 30) -RepetitionDuration (New-TimeSpan -Days 3650)
-Register-ScheduledTask -TaskName "VN_EPB_Retrain_Monthly" -Action $RetrainAction -Trigger $RetrainTrigger -Description "Tái huấn luyện Champion vs Challenger định kỳ 30 ngày." -Force
+$RetrainSettings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+Register-ScheduledTask -TaskName "VN_EPB_Retrain_Monthly" -Action $RetrainAction -Trigger $RetrainTrigger -Settings $RetrainSettings -Description "Tái huấn luyện rolling Champion vs Challenger định kỳ 30 ngày (tự chạy bù & báo Telegram)." -Force
 
 # 4. Tự bật Telegram Chatbot (/dubao, /swpc, /web) khi đăng nhập Windows
 $BotAction = New-ScheduledTaskAction -Execute $PythonwExe -Argument "-m src.telegram_bot" -WorkingDirectory $ProjectRoot
