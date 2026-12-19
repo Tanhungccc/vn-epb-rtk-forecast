@@ -217,7 +217,8 @@ def fetch_latest_ionex_or_nan(now_utc: datetime) -> tuple[dict, str, bool]:
                     "eia_diff": float(aft["eia_diff_ns"].mean()),
                     "eia_ratio": float(aft["eia_ratio_ns"].mean()),
                 }, f"ESA IONEX ({d.isoformat()})", True
-        except Exception:
+        except Exception as exc:  # noqa: BLE001
+            print(f"[live_forecast] IONEX {d.isoformat()} skipped: {exc}", file=sys.stderr)
             continue
     return {
         "eia_north": float("nan"), "eia_south": float("nan"),
@@ -256,7 +257,8 @@ def fetch_hourly_igs_roti(now_utc: datetime) -> tuple[dict[str, float], str, int
                 dir_listings.append((url_dir, resp.text))
                 if len(dir_listings) >= 3:
                     break
-        except Exception:
+        except requests.RequestException as exc:
+            print(f"[live_forecast] BKG dir skipped ({url_dir}): {exc}", file=sys.stderr)
             continue
 
     igs_vals = {f"igs_{st.lower()}_roti": float("nan") for st in IGS_STATIONS}
@@ -267,24 +269,28 @@ def fetch_hourly_igs_roti(now_utc: datetime) -> tuple[dict[str, float], str, int
     for st in LIVE_NRT_STATIONS:
         phase_frames = []
         for url_dir, html in dir_listings:
-            matches = re.findall(rf'href="({st}[^"]+30S_MO\.crx\.gz)"', html, flags=re.I)
+            matches = re.findall(rf'href="({st}[A-Za-z0-9_.-]*30S_MO\.crx\.gz)"', html, flags=re.I)
             if not matches:
                 continue
-            fname = matches[0]
-            dest = out_dir / fname
+            fname = Path(matches[0]).name
+            dest = (out_dir / fname).resolve()
+            if not dest.is_relative_to(out_dir.resolve()):
+                continue
             if not (dest.exists() and dest.stat().st_size > 10_000):
                 try:
                     fr = requests.get(url_dir + fname, timeout=20)
                     if fr.status_code == 200 and len(fr.content) > 10_000:
                         dest.write_bytes(fr.content)
-                except Exception:
+                except requests.RequestException as exc:
+                    print(f"[live_forecast] BKG download skipped ({fname}): {exc}", file=sys.stderr)
                     continue
             if dest.exists() and dest.stat().st_size > 10_000:
                 try:
                     _, df_ph = igs_roti.parse_rinex3_gps_phase(dest)
                     if not df_ph.empty:
                         phase_frames.append(df_ph)
-                except Exception:
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[live_forecast] RINEX parse skipped ({fname}): {exc}", file=sys.stderr)
                     continue
 
         if phase_frames:

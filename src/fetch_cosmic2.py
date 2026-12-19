@@ -42,7 +42,7 @@ def fetch_day(year: int, doy: int, out_dir: Path, extract: bool = True) -> Path:
         extract_dir = out_dir / f"{year}_{doy:03d}"
         extract_dir.mkdir(exist_ok=True)
         with tarfile.open(tar_path, "r:gz") as tf:
-            tf.extractall(extract_dir)  # noqa: S202 - nguồn chính thức UCAR
+            tf.extractall(extract_dir, filter="data")
         print(f"  extracted -> {extract_dir}")
         return extract_dir
     return tar_path

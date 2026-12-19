@@ -71,8 +71,8 @@ def _build_daily_accum_rows(d, day_fc: pd.DataFrame, df_c2: pd.DataFrame, raw_in
         df_inx = precursors.parse_ionex_eia_gradient(inx_p)
         inx_h = df_inx.groupby("utc_hour")[["tec_eia_north", "tec_trough_south", "eia_diff_ns", "eia_ratio_ns"]].mean()
         inx_h = inx_h.reindex(range(0, 24)).interpolate(method="linear", limit_direction="both")
-    except Exception:
-        pass
+    except Exception as exc:  # noqa: BLE001
+        print(f"  [verify] Bỏ qua ESA IONEX {d}: {exc}", file=sys.stderr)
 
     # Tổng hợp SWPC trung bình theo ngày từ forecast_log của ngày d
     swpc_cols = ["f107", "bz_gsm", "v_sw", "ey_mvm", "kp", "dst"]

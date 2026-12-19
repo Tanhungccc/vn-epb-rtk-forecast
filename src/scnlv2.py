@@ -155,8 +155,10 @@ def parse_scnlv2_tar(
     df = pd.concat(rows, ignore_index=True) if rows else pd.DataFrame()
     if not df.empty:
         df["time"] = pd.to_datetime(df["time"], utc=True)
-        # Loại giá trị sentinel (-999)
-        for col in ("s4_L1", "s4_L2", "sigma_phi_L1", "sigma_phi_L2"):
+        # Loại giá trị sentinel (-999) và nhiễu máy thu phi vật lý (S4 > 2.0)
+        for col in ("s4_L1", "s4_L2"):
+            df.loc[(df[col] < 0) | (df[col] > 2.0), col] = np.nan
+        for col in ("sigma_phi_L1", "sigma_phi_L2"):
             df.loc[df[col] < 0, col] = np.nan
 
     stats = {

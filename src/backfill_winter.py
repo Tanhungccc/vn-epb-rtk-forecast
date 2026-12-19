@@ -71,8 +71,9 @@ def _process_day_fast(d: date, om_day: pd.DataFrame, with_igs: bool = False) -> 
         df_inx = precursors.parse_ionex_eia_gradient(inx_path)
         df_inx_h = df_inx.groupby("utc_hour")[["tec_eia_north", "tec_trough_south", "eia_diff_ns", "eia_ratio_ns"]].mean()
         df_inx_h = df_inx_h.reindex(range(0, 24)).interpolate(method="linear", limit_direction="both")
-    except Exception:
-        pass
+    except Exception as exc:  # noqa: BLE001
+        with _PRINT_LOCK:
+            print(f"  [backfill] IONEX {ds_str} skipped: {exc}", flush=True)
 
     igs_piv = {}
     if with_igs:
@@ -95,8 +96,9 @@ def _process_day_fast(d: date, om_day: pd.DataFrame, with_igs: bool = False) -> 
             if not df_igs.empty:
                 for st in ("HKSL", "CUSV", "PIMO", "NTUS"):
                     igs_piv[st] = df_igs[df_igs.station == st].set_index("utc_hour")
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001
+            with _PRINT_LOCK:
+                print(f"  [backfill] IGS {ds_str} skipped: {exc}", flush=True)
 
     c2_tar = None
     for att in range(3):

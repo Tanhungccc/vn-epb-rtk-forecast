@@ -17,7 +17,7 @@ import requests
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 OMNI2_BASE = "https://spdf.gsfc.nasa.gov/pub/data/omni/low_res_omni"
-ESA_IONEX_BASE = "http://navigation-office.esa.int/products/gnss-products"
+ESA_IONEX_BASE = "https://navigation-office.esa.int/products/gnss-products"
 GPS_EPOCH = date(1980, 1, 6)
 
 

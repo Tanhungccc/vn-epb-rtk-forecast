@@ -3,6 +3,8 @@ import numpy as np
 import pandas as pd
 import pydeck as pdk
 
+from src import send_alert
+
 CARTO_DARK_STYLE = "https://basemaps.cartocdn.com/gl/dark-matter-nolabels-gl-style/style.json"
 ESRI_SAT_EXPORT = (
     "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/export"
@@ -21,10 +23,11 @@ CITIES = [
 ]
 
 
-def _prob_rgba(prob: float, alpha: int = 70) -> list[int]:
-    if prob >= 0.65:
+def _prob_rgba(prob: float, model_thresh: float | None = None, alpha: int = 70) -> list[int]:
+    lvl = send_alert._risk_level(prob, model_thresh)
+    if lvl == "ĐỎ":
         return [220, 38, 38, alpha]
-    if prob >= 0.35:
+    if lvl == "VÀNG":
         return [245, 158, 11, alpha]
     return [16, 185, 129, alpha]
 
@@ -45,6 +48,7 @@ def build_zoom_earth_deck(
     pitch: float = 35.0,
     bearing: float = 0.0,
     z_scale_m_per_km: float = 450.0,
+    band_thresholds: dict[str, float | None] | None = None,
 ) -> pdk.Deck:
     """Tạo PyDeck 3D: nền vệ tinh Esri + nhãn thành phố + 3 miền + Dip Equator/EIA + COSMIC-2 3D."""
     layers = [
@@ -65,12 +69,14 @@ def build_zoom_earth_deck(
     poly_rows = []
     for key, label, y0, y1 in bands:
         p = band_probs.get(key, float("nan")) if band_probs else float("nan")
+        m_th = band_thresholds.get(key) if band_thresholds else None
         if np.isfinite(p):
-            lvl = "ĐỎ (Rủi ro cao)" if p >= 0.65 else ("VÀNG (Nhiễu vừa)" if p >= 0.35 else "XANH (An toàn)")
+            lvl_key = send_alert._risk_level(float(p), m_th)
+            lvl = {"ĐỎ": "ĐỎ (Rủi ro cao)", "VÀNG": "VÀNG (Nhiễu vừa)", "XANH": "XANH (An toàn)"}[lvl_key]
             v_str = f"Xác suất EPB: {p*100:.1f}%"
             e_str = f"Cảnh báo: {lvl}"
-            fill = _prob_rgba(p, alpha=68)
-            line = _prob_rgba(p, alpha=220)
+            fill = _prob_rgba(float(p), m_th, alpha=68)
+            line = _prob_rgba(float(p), m_th, alpha=220)
         else:
             v_str = "Khung vùng giám sát Việt Nam"
             e_str = "Theo dõi nhiễu tầng F"

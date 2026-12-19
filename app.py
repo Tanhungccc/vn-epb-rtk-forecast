@@ -15,7 +15,7 @@ import streamlit as st
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
-from src import fetch_madrigal, live_forecast, map3d, roti, train_models  # noqa: E402
+from src import fetch_madrigal, live_forecast, map3d, roti, send_alert, train_models  # noqa: E402
 
 st.set_page_config(page_title="VN EPB & RTK-GNSS Forecast", layout="wide")
 st.title("Hệ thống Dự báo Nhiễu Tầng điện ly & Cảnh báo RTK-GNSS / UAV Việt Nam")
@@ -70,10 +70,11 @@ def load_historical_dataset():
     return df_f, df_c
 
 
-def rtk_recommendation(prob: float) -> tuple[str, str]:
-    if prob >= 0.65:
+def rtk_recommendation(prob: float, model_thresh: float | None = None) -> tuple[str, str]:
+    lvl = send_alert._risk_level(prob, model_thresh)
+    if lvl == "ĐỎ":
         return "ĐỎ", "Nguy cơ mất khóa pha / trượt chu kỳ cao sau 19h30. Khuyến cáo tạm dừng đo đạc RTK độ chính xác cao & hạn chế bay UAV."
-    if prob >= 0.35:
+    if lvl == "VÀNG":
         return "VÀNG", "Thời gian Fix RTK có thể kéo dài bất thường; hạn chế bay UAV ngoài tầm nhìn (BVLOS)."
     return "XANH", "Hoạt động đo đạc RTK-GNSS và bay UAV bình thường."
 
@@ -81,7 +82,7 @@ def rtk_recommendation(prob: float) -> tuple[str, str]:
 with st.expander("ℹ️ Hướng dẫn đọc nhanh cho người dùng (RTK-GNSS / UAV)", expanded=False):
     st.markdown(
         "- **Bong bóng Plasma Xích đạo (EPB):** Là các vùng nhiễu loạn điện ly xuất hiện vào **buổi tối (19:00–24:00 giờ VN)**, có thể làm tín hiệu GPS/RTK bị trễ hoặc mất khóa pha (`S4 >= 0.50`).\n"
-        "- **3 mức cảnh báo:** **XANH (< 35%)** = Bình thường | **VÀNG (35%–65%)** = Fix RTK chậm, hạn chế bay UAV xa | **ĐỎ (≥ 65%)** = Nguy cơ mất khóa cao, nên tạm dừng đo đạc độ chính xác cao.\n"
+        "- **3 mức cảnh báo (đồng bộ với Telegram Bot):** Dùng ngưỡng TSS hiệu chuẩn của từng mô hình kẹp trong **`45%–65%`** cho **VÀNG**, và **`max(75%, ngưỡng VÀNG + 10%)`** cho **ĐỎ**.\n"
         "- **Cách xoay bản đồ 3D:** Kéo chuột trái để di chuyển; giữ **`Shift` + kéo chuột** (hoặc giữ **chuột phải + kéo**) để xoay/nghiêng góc nhìn 3D; cuộn chuột để phóng to/thu nhỏ."
     )
 
@@ -117,18 +118,26 @@ with tab1:
         st.subheader(f"Cảnh báo Vận hành RTK-GNSS & UAV theo 3 Miền (Tin cậy dữ liệu: {conf_pct}%)")
         c_n, c_c, c_s = st.columns(3)
         band_probs = {}
+        band_thresholds = {}
         for col_ui, tgt, label in [
             (c_n, "north", "Bắc Bộ (18°–24°N)"),
             (c_c, "central", "Trung Bộ (12°–18°N)"),
             (c_s, "south", "Nam Bộ (6°–12°N)"),
         ]:
             sub = fc[fc["target"] == tgt]
-            p_max = float(sub["prob"].max()) if not sub.empty else 0.0
-            peak_lt = sub.loc[sub["prob"].idxmax(), "lt_label"] if not sub.empty else "--"
+            if not sub.empty:
+                idx_p = sub["prob"].idxmax()
+                p_max = float(sub.loc[idx_p, "prob"])
+                m_th = float(sub.loc[idx_p, "threshold"]) if "threshold" in sub.columns else None
+                peak_lt = sub.loc[idx_p, "lt_label"]
+            else:
+                p_max, m_th, peak_lt = 0.0, None, "--"
             band_probs[tgt] = p_max
-            lvl, advice = rtk_recommendation(p_max)
+            band_thresholds[tgt] = m_th
+            y_th = send_alert._effective_yellow_thresh(m_th)
+            lvl, advice = rtk_recommendation(p_max, m_th)
             with col_ui:
-                msg = f"**{label}** — Mức **{lvl}** (`Cao nhất {p_max*100:.1f}%` lúc `{peak_lt}` | Tin cậy `{conf_pct}%`)  \n{advice}"
+                msg = f"**{label}** — Mức **{lvl}** (`Cao nhất {p_max*100:.1f}%`, ngưỡng `{y_th*100:.0f}%` lúc `{peak_lt}` | Tin cậy `{conf_pct}%`)  \n{advice}"
                 if lvl == "ĐỎ":
                     st.error(msg)
                 elif lvl == "VÀNG":
@@ -169,7 +178,13 @@ with tab1:
             c_p1, c_p2 = st.columns(2)
             pitch_1 = c_p1.slider("Góc nghiêng 3D (°)", 0, 60, 30, key="p1")
             bear_1 = c_p2.slider("Góc xoay Bắc–Nam (°)", -45, 45, 0, key="b1")
-            st.pydeck_chart(map3d.build_zoom_earth_deck(band_probs=band_probs, pitch=pitch_1, bearing=bear_1), use_container_width=True, height=430)
+            st.pydeck_chart(
+                map3d.build_zoom_earth_deck(
+                    band_probs=band_probs, band_thresholds=band_thresholds, pitch=pitch_1, bearing=bear_1
+                ),
+                use_container_width=True,
+                height=430,
+            )
             st.caption("Đường xanh cyan: Xích đạo từ (~9°N) | Đường tím: Đỉnh EIA (~20°N). Giữ Shift + kéo để xoay tự do.")
 
         with col_chart:
@@ -177,15 +192,22 @@ with tab1:
             vn_fc = fc[fc["target"] == "vn"].copy()
             vn_fc["pct"] = vn_fc["prob"] * 100.0
             fig_ln = go.Figure()
+            bar_colors = []
+            for _, row_v in vn_fc.iterrows():
+                th_v = float(row_v["threshold"]) if "threshold" in vn_fc.columns else None
+                lvl_v = send_alert._risk_level(float(row_v["prob"]), th_v)
+                bar_colors.append("crimson" if lvl_v == "ĐỎ" else ("orange" if lvl_v == "VÀNG" else "seagreen"))
             fig_ln.add_trace(go.Bar(
                 x=vn_fc["lt_label"], y=vn_fc["pct"],
                 text=[f"{v:.0f}%" for v in vn_fc["pct"]], textposition="inside",
                 textfont=dict(color="white", size=12),
                 name="Nguy cơ nhiễu EPB (%)",
-                marker_color=["crimson" if p >= 0.65 else ("orange" if p >= 0.35 else "seagreen") for p in vn_fc["prob"]],
+                marker_color=bar_colors,
             ))
-            fig_ln.add_hline(y=65, line_dash="dash", line_color="red")
-            fig_ln.add_hline(y=35, line_dash="dot", line_color="orange")
+            y_th_vn = send_alert._effective_yellow_thresh(float(vn_fc["threshold"].median())) if "threshold" in vn_fc.columns and not vn_fc.empty else 0.50
+            r_th_vn = max(0.75, y_th_vn + 0.10)
+            fig_ln.add_hline(y=r_th_vn * 100.0, line_dash="dash", line_color="red")
+            fig_ln.add_hline(y=y_th_vn * 100.0, line_dash="dot", line_color="orange")
             fig_ln.update_layout(
                 yaxis=dict(title="Xác suất xuất hiện EPB (%)", range=[0, 112]),
                 xaxis_title="Giờ Việt Nam (LT)",
@@ -193,7 +215,7 @@ with tab1:
                 showlegend=False,
             )
             st.plotly_chart(fig_ln, use_container_width=True, config={"displayModeBar": False})
-            st.caption("Vạch nét đứt đỏ = 65% (ngưỡng ĐỎ) | Vạch chấm cam = 35% (ngưỡng VÀNG).")
+            st.caption(f"Vạch nét đứt đỏ = {r_th_vn*100:.0f}% (ngưỡng ĐỎ) | Vạch chấm cam = {y_th_vn*100:.0f}% (ngưỡng VÀNG).")
 
             if live["shap_peak"] is not None and live["shap_peak"][0] is not None:
                 sh, lt_p, ld_p, pr_p = live["shap_peak"]

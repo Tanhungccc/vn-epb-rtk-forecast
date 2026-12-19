@@ -49,11 +49,13 @@ def fetch_igs_day(d: date, out_dir: Path) -> list[Path]:
     html = r.text
     paths = []
     for st in IGS_STATIONS:
-        m = re.findall(rf'href="({st}[^"]+30S_MO\.crx\.gz)"', html)
+        m = re.findall(rf'href="({st}[A-Za-z0-9_.-]*30S_MO\.crx\.gz)"', html)
         if not m:
             continue
-        fname = m[0]
-        dest = out_dir / fname
+        fname = Path(m[0]).name
+        dest = (out_dir / fname).resolve()
+        if not dest.is_relative_to(out_dir.resolve()):
+            continue
         if dest.exists() and dest.stat().st_size > 500_000:
             paths.append(dest)
             continue

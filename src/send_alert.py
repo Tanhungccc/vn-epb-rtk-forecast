@@ -54,14 +54,23 @@ def load_env_file(env_path: Path | None = None) -> None:
 
 
 def _risk_level(prob: float, model_thresh: float | None = None) -> str:
-    # Dùng ngưỡng TSS của từng mô hình (fallback 0.45) thay vì cố định 0.35 để giảm báo VÀNG giả mùa thấp điểm
-    yellow_th = float(model_thresh) if (model_thresh is not None and 0.30 <= float(model_thresh) <= 0.70) else 0.45
-    red_th = max(0.65, yellow_th + 0.10)
+    # Kẹp ngưỡng TSS vào [0.45, 0.65] thay vì fallback về 0.45 khi th > 0.70 (tránh báo VÀNG giả ở th=0.71..0.79)
+    if model_thresh is None or not (0.0 < float(model_thresh) < 1.0):
+        yellow_th = 0.50
+    else:
+        yellow_th = min(0.65, max(0.45, float(model_thresh)))
+    red_th = max(0.75, yellow_th + 0.10)
     if prob >= red_th:
         return "ĐỎ"
     if prob >= yellow_th:
         return "VÀNG"
     return "XANH"
+
+
+def _effective_yellow_thresh(model_thresh: float | None) -> float:
+    if model_thresh is None or not (0.0 < float(model_thresh) < 1.0):
+        return 0.50
+    return min(0.65, max(0.45, float(model_thresh)))
 
 
 def _load_state() -> dict:
@@ -90,16 +99,25 @@ def build_alert_payload(live: dict) -> tuple[str, str]:
         sub = fc[fc["target"] == tgt]
         if sub.empty:
             continue
-        idx_max = sub["prob"].idxmax()
-        p_max = float(sub.loc[idx_max, "prob"])
-        m_th = float(sub.loc[idx_max, "threshold"]) if "threshold" in sub.columns else None
-        peak_lt = str(sub.loc[idx_max, "lt_label"])
-        lvl = _risk_level(p_max, m_th)
-        if LEVEL_RANK[lvl] > LEVEL_RANK[highest]:
-            highest = lvl
-        if lvl in ("VÀNG", "ĐỎ"):
-            icon = "🔴" if lvl == "ĐỎ" else "🟡"
-            alerts.append(f"{icon} {BAND_NAMES[tgt]}: *{lvl}* ({p_max*100:.1f}% lúc {peak_lt})")
+        best_lvl, best_prob, best_th, best_lt = "XANH", -1.0, 0.50, ""
+        for _, row in sub.iterrows():
+            p = float(row["prob"])
+            m_th = float(row["threshold"]) if "threshold" in sub.columns else None
+            lvl = _risk_level(p, m_th)
+            if (LEVEL_RANK[lvl] > LEVEL_RANK[best_lvl]) or (
+                LEVEL_RANK[lvl] == LEVEL_RANK[best_lvl] and p > best_prob
+            ):
+                best_lvl = lvl
+                best_prob = p
+                best_th = _effective_yellow_thresh(m_th)
+                best_lt = str(row["lt_label"])
+        if LEVEL_RANK[best_lvl] > LEVEL_RANK[highest]:
+            highest = best_lvl
+        if best_lvl in ("VÀNG", "ĐỎ"):
+            icon = "🔴" if best_lvl == "ĐỎ" else "🟡"
+            alerts.append(
+                f"{icon} {BAND_NAMES[tgt]}: *{best_lvl}* ({best_prob*100:.1f}% ≥ {best_th*100:.0f}% lúc {best_lt})"
+            )
 
     if not alerts:
         return "XANH", ""
@@ -146,8 +164,8 @@ def send_telegram_alert(dry_run: bool = False, force: bool = False) -> dict:
                     "level": highest,
                     "message": msg,
                 }
-        except Exception:
-            pass
+        except (ValueError, TypeError) as exc:
+            print(f"[send_alert] Invalid alert_state timestamp ({last_ts_str}): {exc}", file=sys.stderr)
 
     if dry_run:
         return {"sent": False, "dry_run": True, "level": highest, "message": msg}
@@ -200,8 +218,8 @@ def _post_telegram_with_retry(
                 if resp.status_code == 429:
                     try:
                         wait = max(wait, float(resp.json().get("parameters", {}).get("retry_after", wait)))
-                    except Exception:
-                        pass
+                    except (ValueError, TypeError) as exc:
+                        print(f"[send_alert] Could not parse retry_after: {exc}", file=sys.stderr)
                 time.sleep(wait)
                 continue
             return resp

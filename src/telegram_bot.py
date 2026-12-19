@@ -188,6 +188,14 @@ def run_polling() -> None:
 
     offset = None
     err_streak = 0
+    allowed_raw = os.environ.get("TELEGRAM_ALLOWED_CHAT_IDS") or os.environ.get("TELEGRAM_CHAT_ID", "")
+    if "TELEGRAM_CHAT_ID" in allowed_raw:
+        allowed_raw = allowed_raw.split("TELEGRAM_CHAT_ID", 1)[-1].lstrip(":= ").strip()
+    allowed_ids = {cid.strip() for cid in allowed_raw.split(",") if cid.strip().lstrip("-").isdigit()}
+    last_cmd_ts: dict[str, float] = {}
+    min_cmd_interval_sec = 10.0
+    if not allowed_ids:
+        _log("Cảnh báo bảo mật: chưa cấu hình TELEGRAM_CHAT_ID / TELEGRAM_ALLOWED_CHAT_IDS (bot sẽ từ chối mọi chat lạ).", token)
     while True:
         try:
             params = {"timeout": 25}
@@ -207,14 +215,23 @@ def run_polling() -> None:
                     reg_ok = bool(register_commands(token, session=session).get("ok"))
                     if reg_ok:
                         _log("Đã đăng ký lại setMyCommands=True sau khi có mạng.", token)
-                except Exception:
-                    pass
+                except requests.RequestException as exc:
+                    _log(f"Chưa thể đăng ký lại setMyCommands: {exc}", token)
             for upd in resp.get("result", []):
                 offset = upd["update_id"] + 1
                 msg = upd.get("message") or {}
                 text = (msg.get("text") or "").strip()
                 chat_id = (msg.get("chat") or {}).get("id")
                 if chat_id and text.startswith("/"):
+                    cid_str = str(chat_id)
+                    if not allowed_ids or cid_str not in allowed_ids:
+                        _log(f"Từ chối truy cập trái phép từ chat_id={cid_str} ({text[:32]})", token)
+                        continue
+                    now_ts = time.monotonic()
+                    if now_ts - last_cmd_ts.get(cid_str, 0.0) < min_cmd_interval_sec:
+                        _log(f"Giới hạn tần suất chat_id={cid_str} ({text[:32]})", token)
+                        continue
+                    last_cmd_ts[cid_str] = now_ts
                     reply = handle_command(text)
                     _send_reply(token, chat_id, reply, session=session)
                     _log(f"[{chat_id}] {text} -> replied", token)
@@ -228,8 +245,8 @@ def run_polling() -> None:
             if isinstance(e, requests.exceptions.RequestException):
                 try:
                     session.close()
-                except Exception:
-                    pass
+                except OSError as close_exc:
+                    _log(f"Lỗi đóng HTTP session: {close_exc}", token)
                 session = requests.Session()
             # Giảm spam log: chỉ in lỗi mạng liên tiếp lần 1, 2, 5, 10, ...
             if err_streak <= 2 or err_streak % 5 == 0:
