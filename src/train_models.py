@@ -25,7 +25,7 @@ sys.path.insert(0, str(ROOT))
 if sys.stdout is not None and getattr(sys.stdout, "encoding", None) and sys.stdout.encoding.lower() not in ("utf-8", "utf8"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-from src.residual_model import ClimatologyResidualXGB  # noqa: E402
+from src.residual_model import ClimatologyResidualXGB, month_to_season, season_from_df  # noqa: E402
 
 BASE_LAG_COLS = [
     "f107", "bz_gsm", "v_sw", "ey_mvm", "kp", "dst",
@@ -63,13 +63,54 @@ def best_tss_threshold(y_true: np.ndarray, y_prob: np.ndarray) -> float:
 def eval_metrics(y_true: np.ndarray, y_prob: np.ndarray, thresh: float = 0.5) -> dict:
     y_prob_c = np.clip(y_prob, 0.0, 1.0)
     y_pred = (y_prob_c >= thresh).astype(int)
+    cm = confusion_matrix(y_true, y_pred, labels=[0, 1])
+    tn, fp, fn, tp = cm.ravel()
+    pofd = float(fp / (fp + tn)) if (fp + tn) > 0 else float("nan")
     pr_auc = float(average_precision_score(y_true, y_prob_c)) if len(np.unique(y_true)) > 1 else float("nan")
     return {
         "pr_auc": pr_auc,
         "f1": float(f1_score(y_true, y_pred, zero_division=0)),
         "tss": calc_tss(y_true, y_pred),
         "brier": float(brier_score_loss(y_true, y_prob_c)),
+        "pofd": pofd,
     }
+
+
+def stratified_seasonal_blocked_split(tr_all: pd.DataFrame, val_frac: float = 0.25) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Tách Train/Val theo ngày trong từng khối (year, season) để cả hai đều có đủ mùa phân điểm & chí điểm."""
+    tr_dates_set: set[str] = set()
+    val_dates_set: set[str] = set()
+    date_meta = tr_all[["date", "year", "season"]].drop_duplicates(subset=["date"]).sort_values("date")
+    for (_, _), grp in date_meta.groupby(["year", "season"], sort=True):
+        dates = grp["date"].tolist()
+        if len(dates) == 1:
+            tr_dates_set.add(dates[0])
+            continue
+        n_val = max(1, int(round(len(dates) * val_frac)))
+        n_val = min(n_val, len(dates) - 1)
+        tr_dates_set.update(dates[:-n_val])
+        val_dates_set.update(dates[-n_val:])
+    if not val_dates_set:
+        all_d = date_meta["date"].tolist()
+        sp = max(1, int(len(all_d) * (1.0 - val_frac)))
+        return tr_all[tr_all["date"].isin(set(all_d[:sp]))].copy(), tr_all[tr_all["date"].isin(set(all_d[sp:]))].copy()
+    return tr_all[tr_all["date"].isin(tr_dates_set)].copy(), tr_all[tr_all["date"].isin(val_dates_set)].copy()
+
+
+def build_seasonal_climatology(df_fit: pd.DataFrame, f107_col: str, prior_strength: float = 5.0) -> tuple[pd.DataFrame, dict[str, float], float]:
+    """Bảng climatology phân cấp (season, utc_hour, hi_f107) làm mượt Laplace về prior của từng mùa."""
+    global_rate = float(df_fit["y_bin"].mean()) if len(df_fit) else 0.5
+    season_fallback: dict[str, float] = {}
+    for s_name, grp in df_fit.groupby("season"):
+        # Làm mượt nhẹ prior mùa về global_rate để tránh cực đoan khi ít mẫu
+        season_fallback[str(s_name)] = float((grp["y_bin"].sum() + 2.0 * global_rate) / (len(grp) + 2.0))
+    rows = []
+    for (s_name, hr, hi), grp in df_fit.groupby(["season", "utc_hour", "hi_f107"]):
+        s_prior = season_fallback.get(str(s_name), global_rate)
+        p = float((grp["y_bin"].sum() + prior_strength * s_prior) / (len(grp) + prior_strength))
+        rows.append({"season": str(s_name), "utc_hour": int(hr), "hi_f107": int(hi), "prob": p})
+    clim_tbl = pd.DataFrame(rows, columns=["season", "utc_hour", "hi_f107", "prob"])
+    return clim_tbl, season_fallback, global_rate
 
 
 def build_lagged(df: pd.DataFrame, lead: int, s4_col: str) -> tuple[pd.DataFrame, list[str]]:
@@ -123,12 +164,17 @@ def train_one(
     s4_thresh: float = 0.50,
     cal_method: str = "sigmoid",
     models_dir: Path | None = None,
+    drop_igs: bool = False,
+    use_seasonal_clim: bool = True,
 ) -> dict:
     pts_col, s4_col = COL_MAP[target]
     work, feat_cols = build_lagged(df, lead, s4_col)
+    if drop_igs:
+        feat_cols = [c for c in feat_cols if not c.startswith("igs_")]
 
     masked = work[(work["utc_hour"] >= 12) & (work["utc_hour"] <= 17) & (work[pts_col] > 0) & work[s4_col].notna()].copy()
     masked["y_bin"] = (masked[s4_col] >= s4_thresh).astype(int)
+    masked["season"] = season_from_df(masked)
 
     has_2026 = (masked["year"] >= 2026).any()
     if has_2026:
@@ -140,17 +186,14 @@ def train_one(
         tr_all = masked[masked["date"].isin(set(dates[:sp]))].copy()
         te = masked[masked["date"].isin(set(dates[sp:]))].copy()
 
-    tr_dates = sorted(tr_all["date"].unique())
-    val_sp = max(1, int(len(tr_dates) * 0.80))
-    tr_in = tr_all[tr_all["date"].isin(set(tr_dates[:val_sp]))].copy()
-    val = tr_all[tr_all["date"].isin(set(tr_dates[val_sp:]))].copy()
+    tr_in, val = stratified_seasonal_blocked_split(tr_all, val_frac=0.25)
 
     y_tr_in, y_val, y_te = tr_in["y_bin"].to_numpy(), val["y_bin"].to_numpy(), te["y_bin"].to_numpy()
     y_tr_all = tr_all["y_bin"].to_numpy()
     tr_rate = float(y_tr_all.mean()) if len(y_tr_all) else 0.0
     tr_in_rate = float(y_tr_in.mean()) if len(y_tr_in) else 0.0
 
-    # 1. Persistence & Climatology (Laplace-smoothed)
+    # 1. Persistence & Climatology (theo mùa + giờ + F10.7 hoặc legacy)
     pers_s4 = te["s4_persistence"].fillna(float(tr_all[s4_col].mean())).to_numpy()
     m_pers = eval_metrics(y_te, (pers_s4 >= s4_thresh).astype(float), thresh=0.5)
 
@@ -158,14 +201,24 @@ def train_one(
     for dframe in (tr_in, tr_all, te):
         dframe["hi_f107"] = (dframe[f107_c].fillna(150) >= 150).astype(int)
 
-    clim_in_tbl = tr_in.groupby(["utc_hour", "hi_f107"])["y_bin"].agg(
-        prob=lambda s: float((s.sum() + 1.0) / (len(s) + 2.0))
-    ).reset_index()
-    clim_all_tbl = tr_all.groupby(["utc_hour", "hi_f107"])["y_bin"].agg(
-        prob=lambda s: float((s.sum() + 1.0) / (len(s) + 2.0))
-    ).reset_index()
-    te_clim = pd.merge(te[["utc_hour", "hi_f107"]], clim_all_tbl, on=["utc_hour", "hi_f107"], how="left")
-    m_clim = eval_metrics(y_te, te_clim["prob"].fillna(tr_rate).to_numpy(), thresh=0.5)
+    if use_seasonal_clim:
+        clim_in_tbl, season_fb_in, tr_in_rate = build_seasonal_climatology(tr_in, f107_c)
+        clim_all_tbl, season_fb_all, tr_rate = build_seasonal_climatology(tr_all, f107_c)
+        te_clim = pd.merge(te[["season", "utc_hour", "hi_f107"]], clim_all_tbl, on=["season", "utc_hour", "hi_f107"], how="left")
+        fb_te = np.array([season_fb_all.get(s, tr_rate) for s in te["season"].to_numpy()], dtype=float)
+        p_clim_te = te_clim["prob"].to_numpy(dtype=float)
+        p_clim_te = np.where(np.isfinite(p_clim_te), p_clim_te, fb_te)
+        m_clim = eval_metrics(y_te, p_clim_te, thresh=0.5)
+    else:
+        season_fb_in = {}
+        clim_in_tbl = tr_in.groupby(["utc_hour", "hi_f107"])["y_bin"].agg(
+            prob=lambda s: float((s.sum() + 1.0) / (len(s) + 2.0))
+        ).reset_index()
+        clim_all_tbl = tr_all.groupby(["utc_hour", "hi_f107"])["y_bin"].agg(
+            prob=lambda s: float((s.sum() + 1.0) / (len(s) + 2.0))
+        ).reset_index()
+        te_clim = pd.merge(te[["utc_hour", "hi_f107"]], clim_all_tbl, on=["utc_hour", "hi_f107"], how="left")
+        m_clim = eval_metrics(y_te, te_clim["prob"].fillna(tr_rate).to_numpy(), thresh=0.5)
 
     # 2. XGBoost, LightGBM, và Climatology + Residual XGBoost
     n_pos_in = int(y_tr_in.sum())
@@ -181,10 +234,17 @@ def train_one(
         subsample=0.8, colsample_bytree=0.8,
         scale_pos_weight=spw_in, random_state=42, verbose=-1,
     )
-    res_raw = ClimatologyResidualXGB(f107_col=f107_c, clim_tbl=clim_in_tbl, fallback_prob=tr_in_rate)
+    res_raw = ClimatologyResidualXGB(
+        f107_col=f107_c,
+        clim_tbl=clim_in_tbl,
+        fallback_prob=tr_in_rate,
+        use_season=use_seasonal_clim,
+        season_fallback=season_fb_in,
+    )
 
     results = {
         "target": target, "lead": lead, "n_tr": len(tr_all), "pos_tr": int(y_tr_all.sum()),
+        "n_val": len(val), "pos_val": int(y_val.sum()),
         "n_te": len(te), "pos_te": int(y_te.sum()),
         "pers": m_pers, "clim": m_clim,
     }
@@ -198,9 +258,18 @@ def train_one(
         else:
             base_clf.fit(tr_in[feat_cols], y_tr_in)
             if len(np.unique(y_val)) >= 2:
-                cal_model = CalibratedClassifierCV(FrozenEstimator(base_clf), method=cal_method)
-                cal_model.fit(val[feat_cols], y_val)
-                val_prob = cal_model.predict_proba(val[feat_cols])[:, 1]
+                cand_cal = CalibratedClassifierCV(FrozenEstimator(base_clf), method=cal_method)
+                cand_cal.fit(val[feat_cols], y_val)
+                val_prob_cal = cand_cal.predict_proba(val[feat_cols])[:, 1]
+                # xgb_resid khởi tạo từ log-odds mùa vụ đã hiệu chuẩn nên có thể thắng Platt scaling trên Val Brier
+                if m_name == "xgb_resid":
+                    val_prob_raw = base_clf.predict_proba(val[feat_cols])[:, 1]
+                    if brier_score_loss(y_val, val_prob_raw) <= brier_score_loss(y_val, val_prob_cal):
+                        cal_model, val_prob = base_clf, val_prob_raw
+                    else:
+                        cal_model, val_prob = cand_cal, val_prob_cal
+                else:
+                    cal_model, val_prob = cand_cal, val_prob_cal
                 th = best_tss_threshold(y_val, val_prob)
                 prob = cal_model.predict_proba(te[feat_cols])[:, 1]
             else:
@@ -209,6 +278,16 @@ def train_one(
                 prob = base_clf.predict_proba(te[feat_cols])[:, 1]
         met = eval_metrics(y_te, prob, thresh=th)
         met["th"] = th
+        season_met = {}
+        for s_name in ("equinox", "winter_early", "winter_late", "summer"):
+            sm = (te["season"] == s_name).to_numpy()
+            if sm.sum() > 0:
+                s_ev = eval_metrics(y_te[sm], prob[sm], thresh=th)
+                s_ev["n"] = int(sm.sum())
+                s_ev["pos"] = int(y_te[sm].sum())
+                s_ev["mean_prob"] = float(np.mean(prob[sm]))
+                season_met[s_name] = s_ev
+        met["by_season"] = season_met
         results[m_name] = met
         if met["brier"] < best_brier and cal_model is not None:
             best_brier = met["brier"]
@@ -223,6 +302,8 @@ def train_one(
                 "feat_cols": feat_cols,
                 "threshold": th,
                 "test_metrics": met,
+                "use_seasonal_clim": use_seasonal_clim,
+                "drop_igs": drop_igs,
             }
 
     if models_dir is not None and best_bundle is not None:
@@ -239,6 +320,8 @@ def main():
     ap.add_argument("--s4-thresh", type=float, default=0.50)
     ap.add_argument("--cal", choices=["sigmoid", "isotonic"], default="sigmoid")
     ap.add_argument("--models-dir", default=str(ROOT / "models"))
+    ap.add_argument("--drop-igs", action="store_true", help="Bỏ các cột igs_*_roti (ablation / tránh nhiễu thiếu dữ liệu).")
+    ap.add_argument("--no-seasonal-clim", action="store_true", help="Dùng climatology cũ không phân mùa (ablation).")
     args = ap.parse_args()
 
     df = pd.read_parquet(args.data)
@@ -246,11 +329,14 @@ def main():
     summary = []
 
     for tgt in args.targets:
-        print(f"\n=== Target={tgt} (S4>={args.s4_thresh}, Cal={args.cal}) ===")
+        print(f"\n=== Target={tgt} (S4>={args.s4_thresh}, Cal={args.cal}, drop_igs={args.drop_igs}, seasonal_clim={not args.no_seasonal_clim}) ===")
         print(f"{'Lead':>4s} | {'Model':12s} | {'PR-AUC':>6s} | {'F1':>6s} | {'TSS':>6s} | {'Brier':>6s} | {'Th':>4s} | Split")
         print("-" * 88)
         for lead in range(1, 7):
-            res = train_one(df, tgt, lead, s4_thresh=args.s4_thresh, cal_method=args.cal, models_dir=models_dir)
+            res = train_one(
+                df, tgt, lead, s4_thresh=args.s4_thresh, cal_method=args.cal, models_dir=models_dir,
+                drop_igs=args.drop_igs, use_seasonal_clim=not args.no_seasonal_clim,
+            )
             info = f"{res['n_tr']}(+{res['pos_tr']}) / {res['n_te']}(+{res['pos_te']})"
             for label, key in [("Persistence", "pers"), ("Climatology", "clim"), ("XGBoost-Cal", "xgb"), ("LightGBM-Cal", "lgb"), ("XGB-Resid", "xgb_resid")]:
                 m = res[key]

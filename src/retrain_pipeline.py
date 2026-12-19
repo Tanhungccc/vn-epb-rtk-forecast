@@ -54,11 +54,9 @@ def _eval_bundle_on_df(bundle: dict, df_eval: pd.DataFrame, target: str, lead: i
     pts_col, s4_col = train_models.COL_MAP[target]
     work, _ = train_models.build_lagged(df_eval, lead, s4_col)
     sub = work[(work["utc_hour"] >= 12) & (work["utc_hour"] <= 17) & (work[pts_col] > 0) & work[s4_col].notna()].copy()
-    if sub.empty or sub[s4_col].nunique() < 2:
+    if sub.empty:
         return None
     y_true = (sub[s4_col] >= bundle.get("s4_thresh", 0.50)).astype(int).to_numpy()
-    if len(np.unique(y_true)) < 2:
-        return None
     cols = bundle["feat_cols"]
     for c in cols:
         if c not in sub.columns:
@@ -68,10 +66,11 @@ def _eval_bundle_on_df(bundle: dict, df_eval: pd.DataFrame, target: str, lead: i
 
 
 def _challenger_wins(champ: dict, chall: dict) -> bool:
-    """Challenger thắng nếu Brier tốt hơn, hoặc cả PR-AUC & TSS đều vượt mà Brier không xấu hơn > 0.005."""
+    """Challenger thắng nếu Brier tốt hơn rõ rệt, hoặc cả PR-AUC & TSS đều vượt (khi đủ 2 lớp) mà Brier không xấu hơn > 0.005."""
     if chall["brier"] < champ["brier"] - 1e-4:
         return True
-    if chall["pr_auc"] > champ["pr_auc"] and chall["tss"] > champ["tss"] and chall["brier"] <= champ["brier"] + 0.005:
+    has_rank = np.isfinite(chall.get("pr_auc", np.nan)) and np.isfinite(champ.get("pr_auc", np.nan))
+    if has_rank and chall["pr_auc"] > champ["pr_auc"] and chall["tss"] > champ["tss"] and chall["brier"] <= champ["brier"] + 0.005:
         return True
     return False
 

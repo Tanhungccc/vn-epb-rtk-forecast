@@ -15,6 +15,7 @@ import argparse
 import json
 import os
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -52,10 +53,13 @@ def load_env_file(env_path: Path | None = None) -> None:
             os.environ[k] = v
 
 
-def _risk_level(prob: float) -> str:
-    if prob >= 0.65:
+def _risk_level(prob: float, model_thresh: float | None = None) -> str:
+    # Dùng ngưỡng TSS của từng mô hình (fallback 0.45) thay vì cố định 0.35 để giảm báo VÀNG giả mùa thấp điểm
+    yellow_th = float(model_thresh) if (model_thresh is not None and 0.30 <= float(model_thresh) <= 0.70) else 0.45
+    red_th = max(0.65, yellow_th + 0.10)
+    if prob >= red_th:
         return "ĐỎ"
-    if prob >= 0.35:
+    if prob >= yellow_th:
         return "VÀNG"
     return "XANH"
 
@@ -88,8 +92,9 @@ def build_alert_payload(live: dict) -> tuple[str, str]:
             continue
         idx_max = sub["prob"].idxmax()
         p_max = float(sub.loc[idx_max, "prob"])
+        m_th = float(sub.loc[idx_max, "threshold"]) if "threshold" in sub.columns else None
         peak_lt = str(sub.loc[idx_max, "lt_label"])
-        lvl = _risk_level(p_max)
+        lvl = _risk_level(p_max, m_th)
         if LEVEL_RANK[lvl] > LEVEL_RANK[highest]:
             highest = lvl
         if lvl in ("VÀNG", "ĐỎ"):
@@ -122,7 +127,7 @@ def send_telegram_alert(dry_run: bool = False, force: bool = False) -> dict:
     highest, msg = build_alert_payload(live)
 
     if highest == "XANH" or not msg:
-        return {"sent": False, "reason": "Tất cả các miền đều ở mức XANH (<35%).", "level": highest}
+        return {"sent": False, "reason": "Tất cả các miền đều ở mức XANH (dưới ngưỡng cảnh báo).", "level": highest}
 
     now_utc = datetime.now(timezone.utc)
     state = _load_state()
@@ -161,13 +166,10 @@ def send_telegram_alert(dry_run: bool = False, force: bool = False) -> dict:
             "message": msg,
         }
 
-    resp = requests.post(
-        f"https://api.telegram.org/bot{token}/sendMessage",
-        json={"chat_id": chat_id, "text": msg, "parse_mode": "Markdown", "disable_web_page_preview": True},
-        timeout=15,
-    )
+    resp = _post_telegram_with_retry(token, chat_id, msg)
     if not resp.ok:
-        raise RuntimeError(f"Telegram API error {resp.status_code}: {resp.text}")
+        safe_text = resp.text.replace(token, "<REDACTED>")
+        raise RuntimeError(f"Telegram API error {resp.status_code}: {safe_text}")
 
     _save_state({
         "last_level": highest,
@@ -175,6 +177,40 @@ def send_telegram_alert(dry_run: bool = False, force: bool = False) -> dict:
         "last_sent_vn": live.get("now_vn"),
     })
     return {"sent": True, "level": highest, "message": msg}
+
+
+def _post_telegram_with_retry(
+    token: str,
+    chat_id: str,
+    msg: str,
+    attempts: int = 3,
+    backoff_sec: float = 2.0,
+) -> requests.Response:
+    """Gửi tin nhắn Telegram kèm retry/backoff cho lỗi mạng tạm thời, 429 hoặc 5xx."""
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    payload = {"chat_id": chat_id, "text": msg, "parse_mode": "Markdown", "disable_web_page_preview": True}
+    last_err: Exception | None = None
+    for i in range(attempts):
+        try:
+            resp = requests.post(url, json=payload, timeout=20)
+            if resp.ok or (resp.status_code not in (429,) and resp.status_code < 500):
+                return resp
+            if i < attempts - 1:
+                wait = backoff_sec * (2 ** i)
+                if resp.status_code == 429:
+                    try:
+                        wait = max(wait, float(resp.json().get("parameters", {}).get("retry_after", wait)))
+                    except Exception:
+                        pass
+                time.sleep(wait)
+                continue
+            return resp
+        except requests.RequestException as exc:
+            last_err = exc
+            if i < attempts - 1:
+                time.sleep(backoff_sec * (2 ** i))
+    safe_msg = str(last_err).replace(token, "<REDACTED>") if last_err else "unknown error"
+    raise RuntimeError(f"Telegram API request failed after {attempts} attempts: {safe_msg}")
 
 
 if __name__ == "__main__":

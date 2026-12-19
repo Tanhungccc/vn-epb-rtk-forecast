@@ -170,7 +170,8 @@ def verify_forecasts(s4_thresh: float = 0.50) -> pd.DataFrame:
         accum_rows.extend(_build_daily_accum_rows(d, day_fc, df_c2, raw_inx))
 
         for _, r in day_fc.iterrows():
-            s4_obs = _obs_s4_for_target(df_c2, str(r["target"]), int(r["utc_hour"]))
+            hr = int(r["utc_hour"])
+            s4_obs = _obs_s4_for_target(df_c2, str(r["target"]), hr)
             if not np.isfinite(s4_obs):
                 continue
             y_true = int(s4_obs >= s4_thresh)
@@ -178,6 +179,8 @@ def verify_forecasts(s4_thresh: float = 0.50) -> pd.DataFrame:
             matched_rows.append({
                 "date": d.isoformat(),
                 "run_hour_utc": r["run_hour_utc"],
+                "utc_hour": hr,
+                "in_train_window": bool(12 <= hr <= 17),
                 "target": r["target"],
                 "lt_label": r["lt_label"],
                 "lead": int(r["lead"]),
@@ -210,13 +213,22 @@ def verify_forecasts(s4_thresh: float = 0.50) -> pd.DataFrame:
     VERIFY_LOG.parent.mkdir(parents=True, exist_ok=True)
     df_v.to_parquet(VERIFY_LOG, index=False)
 
-    tp = int(((df_v["y_true"] == 1) & (df_v["y_pred"] == 1)).sum())
-    fn = int(((df_v["y_true"] == 1) & (df_v["y_pred"] == 0)).sum())
-    fp = int(((df_v["y_true"] == 0) & (df_v["y_pred"] == 1)).sum())
-    hit_rate = tp / (tp + fn) if (tp + fn) > 0 else float("nan")
-    far = fp / (tp + fp) if (tp + fp) > 0 else float("nan")
-    brier = float(np.mean((df_v["prob"] - df_v["y_true"]) ** 2))
-    print(f"Đối chiếu hoàn tất: {len(df_v)} mẫu | Hit Rate={hit_rate:.3f} | FAR={far:.3f} | Brier={brier:.4f}")
+    def _print_metrics(label: str, sub: pd.DataFrame) -> None:
+        if sub.empty:
+            print(f"  [{label}] 0 mẫu.")
+            return
+        tp = int(((sub["y_true"] == 1) & (sub["y_pred"] == 1)).sum())
+        fn = int(((sub["y_true"] == 1) & (sub["y_pred"] == 0)).sum())
+        fp = int(((sub["y_true"] == 0) & (sub["y_pred"] == 1)).sum())
+        hit_rate = tp / (tp + fn) if (tp + fn) > 0 else float("nan")
+        far = fp / (tp + fp) if (tp + fp) > 0 else float("nan")
+        pofd = fp / int((sub["y_true"] == 0).sum()) if int((sub["y_true"] == 0).sum()) > 0 else float("nan")
+        brier = float(np.mean((sub["prob"] - sub["y_true"]) ** 2))
+        print(f"  [{label}] {len(sub)} mẫu | Hit Rate={hit_rate:.3f} | FAR={far:.3f} | POFD={pofd:.3f} | Brier={brier:.4f}")
+
+    print(f"Đối chiếu hoàn tất (tổng {len(df_v)} mẫu; chính = khung huấn luyện 12–17 UTC / 19:00–00:00 LT):")
+    _print_metrics("IN 12-17 UTC", df_v[df_v["in_train_window"]])
+    _print_metrics("OUT-OF-WINDOW", df_v[~df_v["in_train_window"]])
     return df_v
 
 

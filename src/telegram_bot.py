@@ -11,6 +11,7 @@ Chạy bot (long-polling):
 """
 import argparse
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -89,20 +90,24 @@ def handle_command(cmd_text: str) -> str:
                 continue
             idx_max = sub["prob"].idxmax()
             p_max = float(sub.loc[idx_max, "prob"])
+            m_th = float(sub.loc[idx_max, "threshold"]) if "threshold" in sub.columns else None
             peak_lt = str(sub.loc[idx_max, "lt_label"])
-            if p_max >= 0.65:
-                icon, lvl = "🔴", "ĐỎ"
-            elif p_max >= 0.35:
-                icon, lvl = "🟡", "VÀNG"
-            else:
-                icon, lvl = "🟢", "XANH"
+            lvl = send_alert._risk_level(p_max, m_th)
+            icon = {"ĐỎ": "🔴", "VÀNG": "🟡", "XANH": "🟢"}[lvl]
             lines.append(f"{icon} *{name}*: {lvl} (`{p_max*100:.1f}%` lúc `{peak_lt}`)")
 
         vn_sub = fc[fc["target"] == "vn"]
-        vn_max = float(vn_sub["prob"].max()) if not vn_sub.empty else 0.0
-        if vn_max >= 0.65:
+        if not vn_sub.empty:
+            v_idx = vn_sub["prob"].idxmax()
+            vn_lvl = send_alert._risk_level(
+                float(vn_sub.loc[v_idx, "prob"]),
+                float(vn_sub.loc[v_idx, "threshold"]) if "threshold" in vn_sub.columns else None,
+            )
+        else:
+            vn_lvl = "XANH"
+        if vn_lvl == "ĐỎ":
             advice = "Tạm dừng đo RTK độ chính xác cao & hạn chế bay UAV buổi tối."
-        elif vn_max >= 0.35:
+        elif vn_lvl == "VÀNG":
             advice = "Thời gian Fix RTK có thể chậm; hạn chế bay UAV ngoài tầm nhìn (BVLOS)."
         else:
             advice = "Điều kiện tầng điện ly ổn định, hoạt động RTK/UAV bình thường."
@@ -111,6 +116,13 @@ def handle_command(cmd_text: str) -> str:
         return "\n".join(lines)
 
     return "Lệnh chưa hỗ trợ. Gửi `/help` để xem danh sách lệnh (`/dubao`, `/swpc`, `/web`)."
+
+
+def _redact_token(text: object, token: str = "") -> str:
+    s = str(text)
+    if token:
+        s = s.replace(token, "<REDACTED>")
+    return re.sub(r"/bot[0-9A-Za-z:_-]+/", "/bot<REDACTED>/", s)
 
 
 def _send_reply(token: str, chat_id: int | str, text: str) -> None:
@@ -143,8 +155,13 @@ def run_polling() -> None:
     if not token:
         raise RuntimeError("Thiếu TELEGRAM_BOT_TOKEN trong .env hoặc biến môi trường.")
 
-    reg = register_commands(token)
-    print(f"Bot đang chạy (setMyCommands={reg.get('ok')})... Nhấn Ctrl+C để dừng.", flush=True)
+    try:
+        reg = register_commands(token)
+        reg_ok = reg.get("ok")
+    except Exception as e:  # noqa: BLE001
+        print(f"Cảnh báo setMyCommands: {_redact_token(e, token)}", flush=True)
+        reg_ok = False
+    print(f"Bot đang chạy (setMyCommands={reg_ok})... Nhấn Ctrl+C để dừng.", flush=True)
 
     offset = None
     while True:
@@ -166,7 +183,7 @@ def run_polling() -> None:
             print("Đã dừng bot.", flush=True)
             break
         except Exception as e:  # noqa: BLE001
-            print(f"Lỗi polling: {e}", flush=True)
+            print(f"Lỗi polling: {_redact_token(e, token)}", flush=True)
             time.sleep(5)
 
 
